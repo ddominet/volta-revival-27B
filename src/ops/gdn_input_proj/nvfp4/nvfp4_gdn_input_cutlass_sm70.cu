@@ -46,6 +46,11 @@ std::size_t nvfp4_gdn_input_cutlass_workspace_bytes(std::int32_t tokens) {
 void nvfp4_gdn_input_cutlass_sm70_launch(const Tensor& x, const Weight& weight, Tensor& qkv,
                                          Tensor& z, WorkspaceArena& workspace,
                                          cudaStream_t stream) {
+    if (nvfp4_cutlass_sm70_direct_split_enabled()) {
+        nvfp4_cutlass_sm70_split2_launch(x, weight, Nvfp4GdnInputOutput::kQkvRows, qkv, z, workspace,
+                                         stream);
+        return;
+    }
     auto scope       = workspace.scope();
     Tensor projected = allocate_projected(workspace, x.ne[1]);
     nvfp4_cutlass_sm70_launch(x, weight, projected, workspace, stream);

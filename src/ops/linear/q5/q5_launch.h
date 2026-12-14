@@ -23,6 +23,10 @@ void launch_q5_volta_mma(const Tensor& x, const Weight& w, Tensor& out, bool add
                                                       std::int32_t t) noexcept;
 [[nodiscard]] bool q5_volta_mma_supported(std::int32_t n, std::int32_t k,
                                           std::int32_t t) noexcept;
+// As above, but K need not be a multiple of the 64-weight group (only of 8) when the stored rows
+// are padded to whole groups: the kernel zeroes activations past K.
+[[nodiscard]] bool q5_volta_mma_supported_padded(std::int32_t n, std::int32_t k, std::int32_t t,
+                                                 std::int32_t padded_k) noexcept;
 [[nodiscard]] int q5_volta_mma_splits(std::int32_t n, std::int32_t k, std::int32_t t) noexcept;
 #endif
 

@@ -1,4 +1,4 @@
-# Single-GPU NInfer server on a Tesla V100 (v3.0).
+# Single-GPU NInfer server on a Tesla V100 (v4.0).
 #
 #   mkdir -p models
 #   hf download WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100 qwen3_8_27b_nvfp4_qad.ninfer \

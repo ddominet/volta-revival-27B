@@ -189,11 +189,22 @@ ChunkedWorkspace allocate_chunked_workspace(Allocator& allocator, std::int32_t q
                                             bool normalize_qk) {
     ChunkedWorkspace out;
 #ifdef NINFER_VOLTA_BUILD
-    // sm_70 runs the whole width through the recurrent kernel (see gated_delta_net below), so
-    // the chunked planes are never used; the recurrence's own prepass scratch is.
+    // sm_70 runs the whole width through the recurrent kernel (see gated_delta_net below) unless
+    // the Volta tensor-core chunked path is on: then whole 64-token chunks use its staging and only
+    // the tail needs the recurrence's prepass scratch. q/k normalization happens inside it.
     (void)normalize_qk;
-    if (const std::size_t bytes =
-            detail::gated_delta_net::recurrent_prepared_bytes(qk_heads, value_heads, tokens);
+    const std::int32_t volta_full =
+        detail::gated_delta_net::volta_chunked_enabled()
+            ? (tokens / detail::gated_delta_net::kChunkSize) * detail::gated_delta_net::kChunkSize
+            : 0;
+    if (volta_full > 0) {
+        out.stage = allocator.alloc_bytes(
+            detail::gated_delta_net::volta_chunked_workspace_bytes(qk_heads, value_heads,
+                                                                   volta_full),
+            256);
+    }
+    if (const std::size_t bytes = detail::gated_delta_net::recurrent_prepared_bytes(
+            qk_heads, value_heads, tokens - volta_full);
         bytes > 0) {
         out.recurrent_prepared = allocator.alloc_bytes(bytes, 256);
     }
@@ -267,19 +278,17 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     auto scratch_scope   = ws.scope();
     const std::int32_t T = q.ne[2];
 #ifdef NINFER_VOLTA_BUILD
-    // launch_chunked (gated_delta_net/chunked/*) is the parallel/matmul GDN formulation and
-    // needs Ampere+ mma.sync -- trap-stubbed on sm_70. Forcing T_full=0 routes the entire width
-    // through the tail path below (launch_recurrent_inout), which is the same per-token
-    // sequential-in-one-launch kernel already used for T<kChunkSize tails and for decode
-    // (recurrent_bf16_direct_kernel: `for (token = 0; token < width; ++token)`, state kept in
-    // registers, no compile-time width bound). This matches llama.cpp's own ggml-cuda GDN
-    // kernel, which has no separate chunked/matmul path at all (see its own
-    // "TODO: Add chunked kernel for even faster pre-fill") and vLLM/FLA's default backend,
-    // whose only Volta-specific customization is elsewhere (attention), not GDN's recurrence.
-    // Slower than a real chunk-parallel tensor-core kernel for very long prompts, but correct,
-    // and per 1Cat-vLLM's own SM70 profiling, GDN is a single-digit-percent share of prefill
-    // time next to the GEMM/attention cost anyway. See docs/v100.md.
-    const std::int32_t T_full = 0;
+    // The generic chunked kernels need Ampere+ mma.sync (trap-stubbed on sm_70). By default the whole
+    // width runs through the sequential recurrence (recurrent_bf16_direct_kernel). With
+    // NINFER_GDN_VOLTA_CHUNKED=1, whole 64-token chunks run on the Volta tensor-core chunked kernels
+    // (chunked/volta_chunked.cu) and the remainder on the recurrence. FP16 state storage keeps the
+    // recurrence.
+    const bool volta_chunked = detail::gated_delta_net::volta_chunked_enabled() &&
+                               ssm_state_out.dtype != DType::FP16;
+    const std::int32_t T_full =
+        volta_chunked
+            ? (T / detail::gated_delta_net::kChunkSize) * detail::gated_delta_net::kChunkSize
+            : 0;
 #else
     const std::int32_t T_full =
         ssm_state_out.dtype == DType::FP16
@@ -290,14 +299,27 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     Tensor q_compute         = q;
     Tensor k_compute         = k;
     bool recurrent_normalize = normalize_qk;
-    if (normalize_qk && T_full > 0) {
+#ifdef NINFER_VOLTA_BUILD
+    if (volta_chunked && T_full > 0) {
+        // Normalizes q/k inside; the tail below still normalizes its own tokens.
+        Tensor out_full = out.slice(2, 0, T_full);
+        detail::gated_delta_net::launch_volta_chunked(
+            q.slice(2, 0, T_full), k.slice(2, 0, T_full), v.slice(2, 0, T_full),
+            g.slice(1, 0, T_full), beta.slice(1, 0, T_full), scale, normalize_qk, ssm_state_in,
+            ssm_state_out, out_full, scratch.stage.data, scratch.stage.bytes, stream);
+    }
+    const bool generic_chunked = !volta_chunked && T_full > 0;
+#else
+    const bool generic_chunked = T_full > 0;
+#endif
+    if (normalize_qk && generic_chunked) {
         q_compute = scratch.normalized_q;
         k_compute = scratch.normalized_k;
         l2norm(q, 1.0e-6f, q_compute, stream);
         l2norm(k, 1.0e-6f, k_compute, stream);
         recurrent_normalize = false;
     }
-    if (T_full > 0) {
+    if (generic_chunked) {
         Tensor q_full    = q_compute.slice(2, 0, T_full);
         Tensor k_full    = k_compute.slice(2, 0, T_full);
         Tensor v_full    = v.slice(2, 0, T_full);

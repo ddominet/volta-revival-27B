@@ -60,4 +60,15 @@ void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
                     Tensor& ssm_state_out, Tensor& out, void* workspace,
                     std::size_t workspace_bytes, cudaStream_t stream);
 
+// Volta tensor-core chunked prefill (chunked/volta_chunked.cu). Opt-in with
+// NINFER_GDN_VOLTA_CHUNKED=1 on sm_70 builds; always false elsewhere. Covers whole 64-token chunks;
+// q/k are L2-normalized inside when normalize_qk.
+bool volta_chunked_enabled() noexcept;
+std::size_t volta_chunked_workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads,
+                                          std::int32_t tokens);
+void launch_volta_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                          const Tensor& beta, float scale, bool normalize_qk,
+                          const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
+                          void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail::gated_delta_net

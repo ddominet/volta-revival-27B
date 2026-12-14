@@ -49,6 +49,13 @@ RUN apt-get update \
 COPY --from=build /build/apps/ninfer /usr/local/bin/ninfer
 COPY --from=build /build/apps/ninfer-serve /usr/local/bin/ninfer-serve
 
+# v4.0 prefill paths (Qwen3.8-27B on sm_70). Set any of them to 0 to use the v3.0 path.
+# The vision encoder uses tensor cores without a flag (NINFER_VISION_ATTN_TC=0 restores the old attention kernel).
+ENV NINFER_GDN_VOLTA_CHUNKED=1 \
+    NINFER_NVFP4_FUSED_MLP=1 \
+    NINFER_NVFP4_FUSED_RESIDUAL=1 \
+    NINFER_NVFP4_DIRECT_SPLIT=1
+
 WORKDIR /workspace
 EXPOSE 8080
 STOPSIGNAL SIGTERM

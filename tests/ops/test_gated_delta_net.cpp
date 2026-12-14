@@ -467,6 +467,10 @@ int main() {
     failures += distinct_state_case({"generic grouped-map chunk-tail", 3, 12, 65, true}, 12365u);
     failures += distinct_state_case({"27b two-chunk fused-qk-norm", 16, 48, 128, true}, 12128u);
     failures += inplace_case({"35b two-chunk raw-qk", 16, 32, 128, false}, 12228u);
+    // Long prompts: many chunks then a tail (the Volta tensor-core chunked path carries the state
+    // through 15 chunk boundaries in FP32, with FP16 operands inside each chunk).
+    failures += distinct_state_case({"27b long fused-qk-norm", 16, 48, 1000, true}, 12900u);
+    failures += inplace_case({"27b long in-place fused-qk-norm", 16, 48, 2048, true}, 12948u);
 
     // The production decode path updates selected state-pool slots in place at width one.
     failures += batch_update_case({"27b selected-slot fused-qk-norm", 16, 48, 1, true}, {7}, {7}, 8,

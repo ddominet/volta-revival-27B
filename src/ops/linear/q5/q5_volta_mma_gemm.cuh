@@ -106,8 +106,12 @@ __global__ __launch_bounds__(Q5VoltaMmaSchedule::kThreads, 8) void q5_volta_mma_
         if (r.xactive) {
             const int row = idx / kVecs;
             const int v   = idx % kVecs;
-            r.xraw        = *reinterpret_cast<const uint4*>(
-                x + static_cast<std::int64_t>(t0 + row) * k + kbase + v * 8);
+            // K that is not a multiple of kKStep (vision fc2, k=4304) ends inside the last step:
+            // the activations past k are zero, so the padded weight group contributes nothing.
+            r.xraw = kbase + v * 8 < k
+                         ? *reinterpret_cast<const uint4*>(
+                               x + static_cast<std::int64_t>(t0 + row) * k + kbase + v * 8)
+                         : make_uint4(0u, 0u, 0u, 0u);
         }
         // 8 rows x kKStep weights, fetched once for the warp. Doing this per lane instead would
         // repeat the work 4x, because volta_load_k's I-major-mirrored B fragment gives only 8

@@ -43,6 +43,13 @@ std::size_t fp8_gdn_input_cutlass_workspace_bytes(std::int32_t tokens) {
 
 void fp8_gdn_input_cutlass_sm70_launch(const Tensor& x, const Weight& weight, Tensor& qkv,
                                        Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
+    if (fp8_cutlass_sm70_direct_split_enabled()) {
+        const Fp8RowSegment segments[2] = {
+            {0, Fp8GdnInputOutput::kQkvRows, &qkv},
+            {Fp8GdnInputOutput::kQkvRows, Fp8GdnInputOutput::kRows - Fp8GdnInputOutput::kQkvRows, &z}};
+        fp8_cutlass_sm70_segments_launch(x, weight, segments, 2, workspace, stream);
+        return;
+    }
     auto scope       = workspace.scope();
     Tensor projected = allocate_projected(workspace, x.ne[1]);
     fp8_cutlass_sm70_launch(x, weight, projected, workspace, stream);

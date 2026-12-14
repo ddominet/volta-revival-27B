@@ -148,7 +148,7 @@ void q5_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy pol
     // stores directly to BF16 output, so admit exactly that zero-workspace case here.
     if (workspace != nullptr && t >= 17 &&
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8) &&
-        q5_volta_mma_supported(out.ne[0], x.ne[0], t)) {
+        q5_volta_mma_supported_padded(out.ne[0], x.ne[0], t, w.padded_shape[1])) {
         const std::size_t need = q5_volta_mma_workspace_bytes(out.ne[0], x.ne[0], t);
         if (need == 0) {
             launch_q5_volta_mma(x, w, out, /*add_residual=*/false,

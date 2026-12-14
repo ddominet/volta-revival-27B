@@ -13,6 +13,7 @@
 
 #include <cuda_bf16.h>
 
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -176,6 +177,70 @@ std::size_t fp8_cutlass_sm70_workspace_bytes(std::int32_t n, std::int32_t k, std
     WorkspaceLayoutBuilder layout;
     (void)allocate_scratch(layout, n, k, cols, gemm_workspace_bytes(n, k, cols));
     return layout.peak_bytes(1);
+}
+
+void fp8_cutlass_sm70_segments_launch(const Tensor& x, const Weight& w,
+                                      const Fp8RowSegment* segments, int segment_count,
+                                      WorkspaceArena& ws, cudaStream_t stream) {
+    const int n = w.n;
+    const int k = w.k;
+    const int t = x.ne[1];
+    const std::size_t gemm_bytes = gemm_workspace_bytes(n, k, t);
+    auto scope = ws.scope();
+    Scratch<WorkspaceArena> scratch = allocate_scratch(ws, n, k, t, gemm_bytes);
+    auto* weight = static_cast<cutlass::half_t*>(scratch.weight.data);
+    auto* input  = static_cast<cutlass::half_t*>(scratch.input.data);
+
+    if (w.layout == QuantLayout::VoltaQpnPrepacked && n % 32 == 0 && k % 128 == 0) {
+        const dim3 grid(static_cast<unsigned>((k / 128) * 2), static_cast<unsigned>(n / 32));
+        dequant_fp8_prepacked_to_fp16<<<grid, 128, 0, stream>>>(
+            static_cast<const std::uint8_t*>(w.qdata), n, k, weight);
+    } else {
+        const dim3 block(256);
+        const dim3 grid(static_cast<unsigned>((k / 2 + 255) / 256), static_cast<unsigned>(n), 1u);
+        dequant_fp8_row_to_fp16<<<grid, block, 0, stream>>>(
+            static_cast<const std::uint8_t*>(w.qdata), n, k,
+            w.layout == QuantLayout::VoltaQpnPrepacked, weight);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    const std::int64_t input_count = static_cast<std::int64_t>(t) * k;
+    bf16_to_fp16_kernel<<<static_cast<int>((input_count + 2047) / 2048), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), input, input_count);
+    CUDA_CHECK(cudaGetLastError());
+
+    for (int s = 0; s < segment_count; ++s) {
+        const int r0    = segments[s].row_begin;
+        const int rows  = segments[s].rows;
+        auto* out       = static_cast<ElementOutput*>(segments[s].out->data);
+        if (r0 < 0 || rows <= 0 || r0 + rows > n || (r0 & 1) != 0 ||
+            segments[s].out->numel() != static_cast<std::int64_t>(rows) * t) {
+            throw std::invalid_argument("fp8_cutlass_sm70: invalid row segment");
+        }
+        const cutlass::gemm::GemmCoord shape(t, rows, k);
+        typename Gemm::Arguments args{shape, {input, k}, {weight + static_cast<std::int64_t>(r0) * k, k},
+                                      {out, rows}, {out, rows}, {1.0F, 0.0F}, 1};
+        Gemm op;
+        if (op.can_implement(args) != cutlass::Status::kSuccess ||
+            op.initialize(args, scratch.gemm.data, stream) != cutlass::Status::kSuccess ||
+            op(stream) != cutlass::Status::kSuccess) {
+            throw std::runtime_error("fp8_cutlass_sm70: CUTLASS segment gemm failed");
+        }
+        CUDA_CHECK(cudaGetLastError());
+        const dim3 scale_grid(static_cast<unsigned>(((rows + 1) / 2 + 255) / 256),
+                              static_cast<unsigned>(t), 1u);
+        scale_rows_kernel<<<scale_grid, 256, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(segments[s].out->data),
+            static_cast<const __nv_bfloat16*>(w.scales) + r0, static_cast<std::int64_t>(t), rows);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+bool fp8_cutlass_sm70_direct_split_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_NVFP4_DIRECT_SPLIT");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
 }
 
 void fp8_cutlass_sm70_launch(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& ws,

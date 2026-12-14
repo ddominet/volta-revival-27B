@@ -36,6 +36,15 @@ bool q5_volta_mma_supported(std::int32_t n, std::int32_t k, std::int32_t t) noex
     return true;
 }
 
+bool q5_volta_mma_supported_padded(std::int32_t n, std::int32_t k, std::int32_t t,
+                                   std::int32_t padded_k) noexcept {
+    if (n <= 0 || t <= 0 || k <= 0 || k % 8 != 0) { return false; }
+    constexpr int kGroupK = Q5RowSplitStorage::kGroupK;
+    const std::int64_t whole_groups = (static_cast<std::int64_t>(k) + kGroupK - 1) / kGroupK;
+    if (padded_k % kGroupK != 0 || padded_k < whole_groups * kGroupK) { return false; }
+    return (k / q5_volta_mma_splits(n, k, t)) >= S::kKStep;
+}
+
 // `weight_row_offset` selects a contiguous row band of a parent weight, for ops whose one
 // stored parent feeds several outputs -- gdn_input_proj's value_z is [12288,5120] with rows
 // 0..6143 going to qkv[4096:10240] and 6144..12287 to z. Row-major with a fixed per-row stride,

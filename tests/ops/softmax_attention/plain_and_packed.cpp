@@ -268,6 +268,11 @@ int run_softmax_attention_plain_and_packed_tests() {
         run_case({0, 68, 136}, 101u, StorageProfile::InterleavedQkv, PublicEntry::UniformSegments);
     failures +=
         run_case({0, 256}, 2026u, StorageProfile::InterleavedQkv, PublicEntry::CuSeqlensArena);
+    // Image-sized segments: several key tiles per row, a CTA spanning a segment boundary.
+    failures += run_case({0, 1000, 2600}, 77u, StorageProfile::InterleavedQkv,
+                         PublicEntry::CuSeqlensArena);
+    failures +=
+        run_case({0, 520, 1040}, 5u, StorageProfile::InterleavedQkv, PublicEntry::UniformSegments);
 
     if (failures != 0) {
         std::cerr << "packed_softmax_attention failures=" << failures << '\n';

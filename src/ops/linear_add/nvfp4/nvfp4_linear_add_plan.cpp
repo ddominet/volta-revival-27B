@@ -111,6 +111,10 @@ void launch_linear_then_add(const Tensor& x, const Weight& weight, Tensor& resid
         }
         return;
     }
+    if (x.ne[1] >= kVoltaCutlassMinT && nvfp4_cutlass_sm70_fused_residual_enabled()) {
+        nvfp4_cutlass_sm70_add_launch(x, weight, residual, workspace, stream);
+        return;
+    }
     auto scope       = workspace.scope();
     Tensor projected = allocate_projected(workspace, weight.n, x.ne[1]);
     if (x.ne[1] >= kVoltaCutlassMinT) {

@@ -4,9 +4,11 @@
 #include "core/device.h"
 #ifdef NINFER_VOLTA_BUILD
 #include "ops/softmax_attention/dense/packed/volta.cuh"
+#include "ops/softmax_attention/dense/packed/volta_tc.cuh"
 #endif
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -34,12 +36,53 @@ void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v,
     CUDA_CHECK(cudaGetLastError());
 }
 
+
+#ifdef NINFER_VOLTA_BUILD
+// Tensor-core route (volta_tc.cuh) unless NINFER_VISION_ATTN_TC=0, for the layouts it reads with
+// 16-byte vectors: unit d stride and 16-byte aligned head/token strides and bases.
+bool volta_tc_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_VISION_ATTN_TC");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+
+bool volta_tc_layout_ok(const Tensor& t) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(t.data);
+    return stride_elements(t, 0) == 1 && (addr % 16) == 0 && (t.nb[1] % 16) == 0 &&
+           (t.nb[2] % 16) == 0;
+}
+
+bool launch_volta_tc(const Tensor& q, const Tensor& k, const Tensor& v,
+                     const std::int32_t* cu_seqlens, int segments, int uniform_segment_length,
+                     Tensor& out, cudaStream_t stream) {
+    if (!volta_tc_enabled() || !volta_tc_layout_ok(q) || !volta_tc_layout_ok(k) ||
+        !volta_tc_layout_ok(v)) {
+        return false;
+    }
+    const dim3 grid(static_cast<unsigned>((q.ne[2] + kVisionTcRows - 1) / kVisionTcRows),
+                    kPackedAttentionHeads, 1u);
+    packed_attention_volta_tc_kernel<<<grid, kVisionTcThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
+        static_cast<const __nv_bfloat16*>(v.data), cu_seqlens, segments, uniform_segment_length,
+        q.ne[2], static_cast<__nv_bfloat16*>(out.data), stride_elements(q, 1),
+        stride_elements(q, 2), stride_elements(k, 1), stride_elements(k, 2),
+        stride_elements(v, 1), stride_elements(v, 2));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
 } // namespace
 
 void packed_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v,
                              const Tensor& cu_seqlens, Tensor* tiles, Tensor& out,
                              cudaStream_t stream) {
 #ifdef NINFER_VOLTA_BUILD
+    if (launch_volta_tc(q, k, v, static_cast<const std::int32_t*>(cu_seqlens.data),
+                        cu_seqlens.ne[0] - 1, 0, out, stream)) {
+        return;
+    }
     const dim3 grid(static_cast<unsigned>((q.ne[2] + kPackedAttentionVoltaQueriesPerBlock - 1) /
                                          kPackedAttentionVoltaQueriesPerBlock),
                     kPackedAttentionHeads, 1u);
@@ -95,6 +138,8 @@ void packed_attention_uniform_launch_with_tile(const Tensor& q, const Tensor& k,
                                                std::int32_t segment_length, std::int32_t tile_size,
                                                Tensor& out, cudaStream_t stream) {
 #ifdef NINFER_VOLTA_BUILD
+    (void)tile_size;
+    if (launch_volta_tc(q, k, v, nullptr, 0, segment_length, out, stream)) { return; }
     const dim3 grid(static_cast<unsigned>((q.ne[2] + kPackedAttentionVoltaQueriesPerBlock - 1) /
                                          kPackedAttentionVoltaQueriesPerBlock),
                     kPackedAttentionHeads, 1u);

@@ -16,7 +16,10 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include "ninfer/ops/residual_add.h"
+
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -115,7 +118,7 @@ template <bool FoldRebias>
 __global__ void dequant_nvfp4_qpn_to_fp16(const std::uint8_t* __restrict__ codes,
                                           const std::uint8_t* __restrict__ scales, int n, int k,
                                           float inverse_weight_divisor,
-                                          cutlass::half_t* __restrict__ out) {
+                                          cutlass::half_t* __restrict__ out, int row_step = 1) {
     __shared__ uint4 smem[32][9]; // 32 rows x 8 uint4 (64 half = 128B) + 1 uint4 bank-conflict pad
 
     const int warp      = static_cast<int>(threadIdx.x) >> 5; // 0..3 (group offset within 4-group block)
@@ -163,8 +166,8 @@ __global__ void dequant_nvfp4_qpn_to_fp16(const std::uint8_t* __restrict__ codes
             const int lr      = warp * 8 + p * 4 + (lane >> 3);
             const int out_row = tile * 32 + lr;
             if (out_row < n) {
-                *reinterpret_cast<uint4*>(out + static_cast<std::int64_t>(out_row) * k + k_off) =
-                    smem[lr][vec];
+                *reinterpret_cast<uint4*>(
+                    out + static_cast<std::int64_t>(out_row) * row_step * k + k_off) = smem[lr][vec];
             }
         }
     }
@@ -381,6 +384,157 @@ __global__ void swiglu_fp32_split_rows_kernel(const float* __restrict__ gate_pla
         *reinterpret_cast<const uint2*>(packed);
 }
 
+
+// ---- Fused prefill MLP (gate/up -> SwiGLU -> down + residual) -------------------------------
+// Bit-identical to nvfp4_linear_swiglu_cutlass_sm70_launch followed by the NVFP4 linear_add CUTLASS
+// route. The gate/up weight is dequantized with its rows interleaved (gate j at row 2j, up j at
+// 2j + 1), so every 8-column epilogue access holds four whole (gate, up) pairs with their usual
+// FP32 accumulators; the epilogue computes silu(gate) * up, rounds it to BF16 (the unfused
+// activation) and widens it to FP16 (the down GEMM's operand cast), and packs the four results into
+// the 8 bytes at column / 2. The output is declared as bytes so that address is the FP16
+// activation's. No FP32 gate/up planes, no SwiGLU kernel, no BF16 activation, no down-operand cast.
+
+void dequant_qpn_rows(const Weight& w, std::int32_t r0, std::int32_t rows, cutlass::half_t* dst,
+                      int row_step, cudaStream_t stream) {
+    const std::int32_t k   = w.k;
+    const int groups       = k / 16;
+    const float inv_div    = 1.0F / w.weight_scale_divisor;
+    const bool fold_rebias = (448.0F * 16384.0F * inv_div) <= 60000.0F;
+    const auto* codes      = static_cast<const std::uint8_t*>(w.qdata) +
+                        static_cast<std::int64_t>(r0 / 32) * groups * 32 * 8;
+    const auto* scales = static_cast<const std::uint8_t*>(w.scales) +
+                         static_cast<std::int64_t>(r0 / 32) * groups * 32;
+    const dim3 grid(static_cast<unsigned>((groups + 3) / 4), static_cast<unsigned>((rows + 31) / 32));
+    if (fold_rebias) {
+        dequant_nvfp4_qpn_to_fp16<true>
+            <<<grid, 128, 0, stream>>>(codes, scales, rows, k, inv_div, dst, row_step);
+    } else {
+        dequant_nvfp4_qpn_to_fp16<false>
+            <<<grid, 128, 0, stream>>>(codes, scales, rows, k, inv_div, dst, row_step);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int Count>
+struct SwigluPairEpilogue {
+    using ElementOutput       = std::uint8_t;
+    using ElementAccumulator  = float;
+    using ElementCompute      = float;
+    static int const kCount   = Count;
+    using FragmentOutput      = cutlass::Array<std::uint8_t, Count>;
+    using FragmentAccumulator = cutlass::Array<float, Count>;
+    using FragmentSource      = cutlass::Array<std::uint8_t, Count>;
+    static cutlass::FloatRoundStyle const kRound = cutlass::FloatRoundStyle::round_to_nearest;
+    struct Params {
+        CUTLASS_HOST_DEVICE Params() {}
+    };
+    CUTLASS_HOST_DEVICE explicit SwigluPairEpilogue(Params const&) {}
+    CUTLASS_HOST_DEVICE bool is_source_needed() const { return false; }
+    CUTLASS_HOST_DEVICE void set_k_partition(int, int) {}
+    CUTLASS_DEVICE FragmentOutput operator()(FragmentAccumulator const& acc) const {
+        FragmentOutput out;
+        auto* h = reinterpret_cast<__half*>(&out);
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < Count / 2; ++i) {
+            const float r = silu(acc[2 * i]) * acc[2 * i + 1];
+            h[i]          = __float2half_rn(__bfloat162float(__float2bfloat16_rn(r)));
+        }
+        return out;
+    }
+    CUTLASS_DEVICE FragmentOutput operator()(FragmentAccumulator const& acc,
+                                             FragmentSource const&) const {
+        return (*this)(acc);
+    }
+};
+static_assert(sizeof(cutlass::Array<std::uint8_t, 8>) == 4 * sizeof(__half));
+
+using GemmSwiglu = cutlass::gemm::device::Gemm<
+    ElementInputA, LayoutInputA, ElementInputB, LayoutInputB, std::uint8_t, LayoutOutput,
+    ElementAccumulator, MMAOp, SmArch, ShapeMMAThreadBlock, ShapeMMAWarp, ShapeMMAOp,
+    SwigluPairEpilogue<8>, SwizzleThreadBlock, kNumStages>;
+
+// residual = bf16(float(residual) + float(bf16(acc))): exactly the CUTLASS BF16 output followed
+// by residual_add's arithmetic, done in the epilogue with the residual as source and destination.
+template <int Count>
+struct ResidualAddEpilogue {
+    using ElementOutput       = cutlass::bfloat16_t;
+    using ElementAccumulator  = float;
+    using ElementCompute      = float;
+    static int const kCount   = Count;
+    using FragmentOutput      = cutlass::Array<cutlass::bfloat16_t, Count>;
+    using FragmentAccumulator = cutlass::Array<float, Count>;
+    using FragmentSource      = cutlass::Array<cutlass::bfloat16_t, Count>;
+    static cutlass::FloatRoundStyle const kRound = cutlass::FloatRoundStyle::round_to_nearest;
+    struct Params {
+        CUTLASS_HOST_DEVICE Params() {}
+    };
+    CUTLASS_HOST_DEVICE explicit ResidualAddEpilogue(Params const&) {}
+    CUTLASS_HOST_DEVICE bool is_source_needed() const { return true; }
+    CUTLASS_HOST_DEVICE void set_k_partition(int, int) {}
+    CUTLASS_DEVICE FragmentOutput operator()(FragmentAccumulator const& acc,
+                                             FragmentSource const& residual) const {
+        FragmentOutput out;
+        const auto* r = reinterpret_cast<const __nv_bfloat16*>(&residual);
+        auto* o       = reinterpret_cast<__nv_bfloat16*>(&out);
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < Count; ++i) {
+            const float y = __bfloat162float(__float2bfloat16_rn(acc[i]));
+            o[i]          = __float2bfloat16_rn(__bfloat162float(r[i]) + y);
+        }
+        return out;
+    }
+    CUTLASS_DEVICE FragmentOutput operator()(FragmentAccumulator const& acc) const {
+        FragmentOutput out;
+        auto* o = reinterpret_cast<__nv_bfloat16*>(&out);
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < Count; ++i) { o[i] = __float2bfloat16_rn(acc[i]); }
+        return out;
+    }
+};
+
+using GemmResidual = cutlass::gemm::device::Gemm<
+    ElementInputA, LayoutInputA, ElementInputB, LayoutInputB, ElementOutput, LayoutOutput,
+    ElementAccumulator, MMAOp, SmArch, ShapeMMAThreadBlock, ShapeMMAWarp, ShapeMMAOp,
+    ResidualAddEpilogue<8>, SwizzleThreadBlock, kNumStages>;
+
+// residual {n, cols} BF16 += x16 {k, cols} . w16^T, in the epilogue.
+void run_gemm_residual(const cutlass::half_t* x_fp16, const cutlass::half_t* w_fp16,
+                       __nv_bfloat16* residual, std::int32_t n, std::int32_t k, std::int32_t cols,
+                       void* gemm_workspace, cudaStream_t stream) {
+    cutlass::gemm::GemmCoord problem(cols, n, k);
+    auto* r = reinterpret_cast<cutlass::bfloat16_t*>(residual);
+    typename GemmResidual::Arguments arguments{problem, {x_fp16, k}, {w_fp16, k}, {r, n}, {r, n}, {}, 1};
+    GemmResidual gemm_op;
+    if (gemm_op.can_implement(arguments) != cutlass::Status::kSuccess ||
+        gemm_op.initialize(arguments, gemm_workspace, stream) != cutlass::Status::kSuccess ||
+        gemm_op(stream) != cutlass::Status::kSuccess) {
+        throw std::runtime_error("nvfp4_cutlass_sm70: residual GEMM failed");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class Allocator>
+struct FusedMlpWorkspace {
+    Tensor x_fp16;    // {k, cols}
+    Tensor w_fp16;    // {k, n}: interleaved gate/up, later the down weight
+    Tensor act_fp16;  // {n / 2, cols}
+    Tensor projected; // {k, cols} BF16
+    DeviceSpan gemm_workspace;
+};
+
+template <class Allocator>
+FusedMlpWorkspace<Allocator> allocate_fused_mlp_workspace(Allocator& allocator, std::int32_t n,
+                                                          std::int32_t k, std::int32_t cols) {
+    FusedMlpWorkspace<Allocator> out;
+    out.x_fp16    = allocator.alloc(DType::FP16, {k, cols});
+    out.w_fp16    = allocator.alloc(DType::FP16, {k, n});
+    out.act_fp16  = allocator.alloc(DType::FP16, {n / 2, cols});
+    out.projected = allocator.alloc(DType::BF16, {k, cols});
+    const std::size_t gemm_bytes = gemm_workspace_bytes<Gemm>(k, n / 2, cols);
+    if (gemm_bytes > 0) { out.gemm_workspace = allocator.alloc_bytes(gemm_bytes); }
+    return out;
+}
+
 } // namespace
 
 std::size_t nvfp4_cutlass_sm70_workspace_bytes(std::int32_t n, std::int32_t k,
@@ -463,6 +617,138 @@ void nvfp4_linear_swiglu_cutlass_sm70_launch(const Tensor& x, const Weight& w, T
                 half, quads);
             CUDA_CHECK(cudaGetLastError());
         }
+    }
+}
+
+bool nvfp4_cutlass_sm70_direct_split_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_NVFP4_DIRECT_SPLIT");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+void nvfp4_cutlass_sm70_split2_launch(const Tensor& x, const Weight& w, std::int32_t first_rows,
+                                      Tensor& first, Tensor& second, WorkspaceArena& ws,
+                                      cudaStream_t stream) {
+    const std::int32_t k    = x.ne[0];
+    const std::int32_t cols = x.ne[1];
+    const std::int32_t n    = w.n;
+    if (first_rows <= 0 || first_rows >= n ||
+        first.numel() != static_cast<std::int64_t>(first_rows) * cols ||
+        second.numel() != static_cast<std::int64_t>(n - first_rows) * cols) {
+        throw std::invalid_argument("nvfp4_cutlass_sm70_split2: invalid shape");
+    }
+    auto scratch_scope = ws.scope();
+    CutlassWorkspace<WorkspaceArena> scratch =
+        allocate_cutlass_workspace(ws, n, k, cols, gemm_workspace_bytes<Gemm>(n, k, cols));
+    auto* w_fp16 = static_cast<cutlass::half_t*>(scratch.w_fp16.data);
+    auto* x_fp16 = static_cast<cutlass::half_t*>(scratch.x_fp16.data);
+    stage_operands(x, w, w_fp16, x_fp16, stream);
+    run_gemm<Gemm>(x_fp16, w_fp16, static_cast<ElementOutput*>(first.data), first_rows, k, cols,
+                   scratch.gemm_workspace.data, stream);
+    run_gemm<Gemm>(x_fp16, w_fp16 + static_cast<std::int64_t>(first_rows) * k,
+                   static_cast<ElementOutput*>(second.data), n - first_rows, k, cols,
+                   scratch.gemm_workspace.data, stream);
+}
+
+bool nvfp4_cutlass_sm70_fused_residual_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_NVFP4_FUSED_RESIDUAL");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+void nvfp4_cutlass_sm70_add_launch(const Tensor& x, const Weight& w, Tensor& residual,
+                                   WorkspaceArena& ws, cudaStream_t stream) {
+    const std::int32_t k    = x.ne[0];
+    const std::int32_t cols = x.ne[1];
+    const std::int32_t n    = w.n;
+    if (residual.ne[0] != n || residual.ne[1] != cols) {
+        throw std::invalid_argument("nvfp4_cutlass_sm70_add: invalid shape");
+    }
+    auto scratch_scope = ws.scope();
+    CutlassWorkspace<WorkspaceArena> scratch =
+        allocate_cutlass_workspace(ws, n, k, cols, gemm_workspace_bytes<Gemm>(n, k, cols));
+    auto* w_fp16 = static_cast<cutlass::half_t*>(scratch.w_fp16.data);
+    auto* x_fp16 = static_cast<cutlass::half_t*>(scratch.x_fp16.data);
+    stage_operands(x, w, w_fp16, x_fp16, stream);
+    run_gemm_residual(x_fp16, w_fp16, static_cast<__nv_bfloat16*>(residual.data), n, k, cols,
+                      scratch.gemm_workspace.data, stream);
+}
+
+bool nvfp4_mlp_cutlass_sm70_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_NVFP4_FUSED_MLP");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+bool nvfp4_mlp_cutlass_sm70_supported(const Weight& gate_up, const Weight& down,
+                                      std::int32_t cols) {
+    return cols > 0 && gate_up.qtype == QType::NVFP4 && down.qtype == QType::NVFP4 &&
+           gate_up.layout == QuantLayout::VoltaQpnPrepacked &&
+           down.layout == QuantLayout::VoltaQpnPrepacked && gate_up.n % 256 == 0 &&
+           down.k == gate_up.n / 2 && down.n == gate_up.k && gate_up.k % 64 == 0 &&
+           down.n % 32 == 0 &&
+           static_cast<std::int64_t>(down.n) * down.k <= static_cast<std::int64_t>(gate_up.n) * gate_up.k;
+}
+
+std::size_t nvfp4_mlp_cutlass_sm70_workspace_bytes(std::int32_t n, std::int32_t k,
+                                                   std::int32_t cols) {
+    WorkspaceLayoutBuilder layout;
+    (void)allocate_fused_mlp_workspace(layout, n, k, cols);
+    return layout.peak_bytes(1);
+}
+
+void nvfp4_mlp_cutlass_sm70_launch(const Tensor& x, const Weight& gate_up, const Weight& down,
+                                   Tensor& residual, WorkspaceArena& ws, cudaStream_t stream) {
+    const std::int32_t k    = x.ne[0];
+    const std::int32_t cols = x.ne[1];
+    const std::int32_t n    = gate_up.n;
+    const std::int32_t half = n / 2;
+    if (!nvfp4_mlp_cutlass_sm70_supported(gate_up, down, cols) || k != gate_up.k ||
+        residual.ne[0] != down.n || residual.ne[1] != cols) {
+        throw std::invalid_argument("nvfp4 fused mlp cutlass: unsupported shape");
+    }
+    auto scope = ws.scope();
+    FusedMlpWorkspace<WorkspaceArena> scratch = allocate_fused_mlp_workspace(ws, n, k, cols);
+    auto* x16   = static_cast<cutlass::half_t*>(scratch.x_fp16.data);
+    auto* w16   = static_cast<cutlass::half_t*>(scratch.w_fp16.data);
+    auto* act16 = static_cast<cutlass::half_t*>(scratch.act_fp16.data);
+
+    const std::int64_t x_count = static_cast<std::int64_t>(cols) * k;
+    bf16_to_fp16_kernel<<<static_cast<int>((x_count + 2047) / 2048), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), x16, x_count);
+    CUDA_CHECK(cudaGetLastError());
+    dequant_qpn_rows(gate_up, 0, half, w16, 2, stream);             // gate j -> row 2j
+    dequant_qpn_rows(gate_up, half, half, w16 + k, 2, stream);      // up j   -> row 2j + 1
+
+    {
+        cutlass::gemm::GemmCoord problem(cols, n, k);
+        auto* act_bytes = reinterpret_cast<std::uint8_t*>(act16);
+        typename GemmSwiglu::Arguments arguments{
+            problem, {x16, k}, {w16, k}, {act_bytes, 2 * half}, {act_bytes, 2 * half}, {}, 1};
+        GemmSwiglu gemm_op;
+        if (gemm_op.can_implement(arguments) != cutlass::Status::kSuccess ||
+            gemm_op.initialize(arguments, scratch.gemm_workspace.data, stream) !=
+                cutlass::Status::kSuccess ||
+            gemm_op(stream) != cutlass::Status::kSuccess) {
+            throw std::runtime_error("nvfp4 fused mlp: CUTLASS SwiGLU GEMM failed");
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    dequant_qpn_rows(down, 0, down.n, w16, 1, stream);
+    if (nvfp4_cutlass_sm70_fused_residual_enabled()) {
+        run_gemm_residual(act16, w16, static_cast<__nv_bfloat16*>(residual.data), down.n, down.k,
+                          cols, scratch.gemm_workspace.data, stream);
+    } else {
+        run_gemm<Gemm>(act16, w16, static_cast<ElementOutput*>(scratch.projected.data), down.n,
+                       down.k, cols, scratch.gemm_workspace.data, stream);
+        residual_add(scratch.projected, residual, stream);
     }
 }
 

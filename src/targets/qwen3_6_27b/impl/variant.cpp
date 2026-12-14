@@ -27,6 +27,8 @@
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
+#include "ops/linear/nvfp4/nvfp4_cutlass_sm70.h"
+#include "ops/linear/volta_qpn_width.h"
 #include <cstdlib>
 #endif
 
@@ -136,6 +138,13 @@ std::size_t post_mixer_workspace_bytes(QType gate_up_qtype, QType down_qtype,
     }
     std::size_t peak = layout.peak_bytes(1);
 #ifdef NINFER_VOLTA_BUILD
+    if (gate_up_qtype == QType::NVFP4 && down_qtype == QType::NVFP4 &&
+        policy == ops::LinearPolicy::A16Only && last >= ops::detail::kVoltaCutlassMinT &&
+        ops::detail::nvfp4_mlp_cutlass_sm70_enabled()) {
+        peak = std::max(peak, ops::detail::nvfp4_mlp_cutlass_sm70_workspace_bytes(
+                                  2 * TextConfig::intermediate, TextConfig::hidden,
+                                  last));
+    }
     const bool volta_fused_mlp =
         policy == ops::LinearPolicy::A16Only && first <= ops::detail::kVoltaQpnMaxTokens &&
         (((gate_up_qtype == QType::NVFP4 || gate_up_qtype == QType::FP8_E4M3FN_ROW_BF16S) &&
@@ -704,6 +713,18 @@ bool Variant::gdn_output_projection_from_gated_norm(
 void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                          qwen3_6::TextPhase, const ::ninfer::ops::SparseMoeHints&,
                          WorkspaceArena& workspace, cudaStream_t stream) {
+#ifdef NINFER_VOLTA_BUILD
+    if (hidden.ne[1] >= ops::detail::kVoltaCutlassMinT &&
+        ops::detail::nvfp4_mlp_cutlass_sm70_enabled() &&
+        text_policy(weights.gate_up) == ops::LinearPolicy::A16Only &&
+        text_policy(weights.down) == ops::LinearPolicy::A16Only &&
+        ops::detail::nvfp4_mlp_cutlass_sm70_supported(weights.gate_up, weights.down,
+                                                      hidden.ne[1])) {
+        ops::detail::nvfp4_mlp_cutlass_sm70_launch(hidden, weights.gate_up, weights.down, residual,
+                                                   workspace, stream);
+        return;
+    }
+#endif
     auto scope        = workspace.scope();
     Tensor activation = workspace.alloc(DType::BF16, {TextConfig::intermediate, hidden.ne[1]});
     ops::linear_swiglu(hidden, weights.gate_up, activation, text_policy(weights.gate_up), workspace,
