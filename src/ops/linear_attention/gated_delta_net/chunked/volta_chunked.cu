@@ -1,5 +1,5 @@
 // Volta (sm_70) tensor-core chunked Gated DeltaNet prefill, ported from the Qwen4 engine
-// volta-revival (https://github.com/ddominet/volta-revival): helper warps in the state-passing
+// volta-revival-35B (https://github.com/ddominet/volta-revival-35B): helper warps in the state-passing
 // kernel, register-held block inverse, loads requested a tile ahead, race-free row decays. FP16 WMMA products with FP32
 // accumulation; the running state stays FP32 between chunks. Opt-in: NINFER_GDN_VOLTA_CHUNKED=1.
 #include "ops/linear_attention/gated_delta_net/launch.h"

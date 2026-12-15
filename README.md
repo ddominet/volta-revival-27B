@@ -2,7 +2,7 @@
 
 **Qwen3.8-27B on one Tesla V100.** This C++/CUDA inference server runs **Qwen3.8-27B** with a **262,144-token context** on a single NVIDIA Tesla V100 32 GB (`sm_70`). It serves text, images and video through OpenAI- and Anthropic-compatible HTTP APIs and a local CLI.
 
-This repository is version 4.0 of volta-revival-27B (until 4.0 named ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Earlier releases (v1.0, v2.0 and v3.0) rebuilt V100 attention, DFlash2 speculative decoding and NVIDIA NVFP4 QAD support; the full v3.0 README, including older benchmark tables, the cross-engine comparison and the v1–v3 change lists, is kept at [docs/history/README-v3.0.md](docs/history/README-v3.0.md). The sibling Qwen4 project is [ddominet/volta-revival](https://github.com/ddominet/volta-revival), from which version 4.0 ported its Volta Gated DeltaNet kernels.
+This repository is version 4.0 of volta-revival-27B (until 4.0 named ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Earlier releases (v1.0, v2.0 and v3.0) rebuilt V100 attention, DFlash2 speculative decoding and NVIDIA NVFP4 QAD support; the full v3.0 README, including older benchmark tables, the cross-engine comparison and the v1–v3 change lists, is kept at [docs/history/README-v3.0.md](docs/history/README-v3.0.md). The sibling Qwen4 project is [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B), from which version 4.0 ported its Volta Gated DeltaNet kernels.
 
 Version `4.0`. [v3.0 benchmarks & history](docs/history/README-v3.0.md) · [Documentation](docs/README.md) · [HTTP serving](docs/serving.md) · [CLI guide](docs/cli.md)
 
@@ -195,7 +195,7 @@ kubectl -n ninfer apply -f deploy/kubernetes/ninfer.yaml
 
 ## What is new in 4.0
 
-- **Chunked Volta GDN prefill (`NINFER_GDN_VOLTA_CHUNKED=1`):** Gated DeltaNet prefill now runs whole 64-token chunks on Volta FP16 tensor cores instead of the token-by-token recurrence (ported from [volta-revival](https://github.com/ddominet/volta-revival)). GDN time for a 24K prompt fell from 1.40 s to 0.65 s.
+- **Chunked Volta GDN prefill (`NINFER_GDN_VOLTA_CHUNKED=1`):** Gated DeltaNet prefill now runs whole 64-token chunks on Volta FP16 tensor cores instead of the token-by-token recurrence (ported from [volta-revival-35B](https://github.com/ddominet/volta-revival-35B)). GDN time for a 24K prompt fell from 1.40 s to 0.65 s.
 - **Fused prefill MLP (`NINFER_NVFP4_FUSED_MLP=1`):** The prefill MLP runs as one fused function, computing SwiGLU inside the gate/up GEMM epilogue and writing straight into the down projection's FP16 input. This removes two FP32 intermediate planes, a kernel and two copies per layer, cutting the MLP workspace from 591 MB to 469 MB.
 - **Fused residual add (`NINFER_NVFP4_FUSED_RESIDUAL=1`):** The residual add is folded into the down-projection and output-projection GEMM epilogues.
 - **Direct split projections (`NINFER_NVFP4_DIRECT_SPLIT=1`):** The NVFP4 and FP8 input projections write `q`/`k`/`v`/`gate` (and `qkv`/`z`) directly to their destinations instead of writing one large intermediate buffer followed by a split copy.
@@ -216,7 +216,7 @@ kubectl -n ninfer apply -f deploy/kubernetes/ninfer.yaml
 
 - [Neroued/ninfer](https://github.com/Neroued/ninfer) — original NInfer engine, artifact container, serving stack and published model artifacts.
 - [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100) — original Tesla V100 (`sm_70`) port, software NVFP4 on Volta tensor cores, quadpair-split-N kernels, load-time prepacking and INT8 paged KV cache.
-- [ddominet/volta-revival](https://github.com/ddominet/volta-revival) — Volta chunked Gated DeltaNet kernels ported into v4.0.
+- [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B) — Volta chunked Gated DeltaNet kernels ported into v4.0.
 - [NVIDIA](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD) and [WarlaxZ](https://huggingface.co/WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100) — Qwen3.8-27B NVFP4 QAD quantization and V100 NInfer v3 artifact packaging.
 - [dnv2003/v100-skinny](https://github.com/dnv2003/v100-skinny) — inspiration for Volta QPN prepacking and fragment layouts.
 - [syv-ai/qwen38-27b-rtx3090](https://github.com/syv-ai/qwen38-27b-rtx3090) — inspiration for context-lookup MTP.
