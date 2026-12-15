@@ -1,31 +1,63 @@
-# ninfer-v100-fast
+# volta-revival-27B
 
 **Qwen3.8-27B on one Tesla V100.** This C++/CUDA inference server runs **Qwen3.8-27B** with a **262,144-token context** on a single NVIDIA Tesla V100 32 GB (`sm_70`). It serves text, images and video through OpenAI- and Anthropic-compatible HTTP APIs and a local CLI.
 
-This repository is version 4.0 of [ddominet/ninfer-v100-fast](https://github.com/ddominet/ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Earlier releases (v1.0, v2.0 and v3.0) rebuilt V100 attention, DFlash2 speculative decoding and NVIDIA NVFP4 QAD support; the full v3.0 README, including older benchmark tables, the cross-engine comparison and the v1–v3 change lists, is kept at [docs/history/README-v3.0.md](docs/history/README-v3.0.md). The sibling Qwen4 project is [ddominet/volta-revival](https://github.com/ddominet/volta-revival), from which version 4.0 ported its Volta Gated DeltaNet kernels.
+This repository is version 4.0 of volta-revival-27B (until 4.0 named ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Earlier releases (v1.0, v2.0 and v3.0) rebuilt V100 attention, DFlash2 speculative decoding and NVIDIA NVFP4 QAD support; the full v3.0 README, including older benchmark tables, the cross-engine comparison and the v1–v3 change lists, is kept at [docs/history/README-v3.0.md](docs/history/README-v3.0.md). The sibling Qwen4 project is [ddominet/volta-revival](https://github.com/ddominet/volta-revival), from which version 4.0 ported its Volta Gated DeltaNet kernels.
 
 Version `4.0`. [v3.0 benchmarks & history](docs/history/README-v3.0.md) · [Documentation](docs/README.md) · [HTTP serving](docs/serving.md) · [CLI guide](docs/cli.md)
 
 ## Benchmarks
 
-All v4.0 figures below were measured on one Tesla V100-PCIe-32GB with CUDA 12.8, ECC off, the memory clock at 1,053 MHz (stock 877 MHz) and the power limit at 250 W. A stock card was not measured. Both v3.0 and v4.0 used the recommended server flags: NVFP4 QAD artifact, DFlash2 `K=7`, INT8 KV cache, 262,144 context, 8 lanes, prefill chunk 2048 and `--no-cuda-graph`.
+All v4.0 figures below were measured on one Tesla V100-PCIe-32GB with CUDA 12.8, ECC off, the memory clock at 1,053 MHz (stock 877 MHz) and the power limit at 250 W. A stock card was not measured. Both v3.0 and v4.0 used the recommended server flags: NVFP4 QAD artifact, DFlash2 `K=7`, INT8 KV cache, 262,144 context, 8 lanes, prefill chunk 2048, `--no-cuda-graph` and `--vision`.
 
-### Prompt processing
+v3.0 and v4.0 were measured back to back on the same card with the same flags and the same client as the
+v3.0 tables: cold natural-text prompts (prose, fiction and source code from `eval/corpora/perplexity-1m`) over
+HTTP, greedy decoding, thinking off, 256 output tokens per request; 6 requests per row up to 24K and 3 from 90K.
 
-Cold prompts over HTTP, tokens per second, mean of 3 runs, measured with the same harness for both releases:
+### Prompt processing by context length
 
-| Prompt | v3.0 | v4.0 | Change |
-|---|---:|---:|---:|
-| 1K | 1,075 | 1,151 | +7.1% |
-| 6K | 1,295 | 1,400 | +8.1% |
-| 16K | 1,229 | 1,317 | +7.2% |
-| 24K | 1,175 | 1,255 | +6.8% |
+| Prompt (mean tokens) | v3.0 tok/s | v4.0 tok/s | Change | v4.0 time to first token |
+|---|---:|---:|---:|---:|
+| ~60 | 392 | 393 | 0% | 0.15 s |
+| 1K (1,127) | 1,073 | 1,157 | +7.8% | 0.97 s |
+| 6K (5,935) | 1,266 | 1,364 | +7.7% | 4.35 s |
+| 24K (24,108) | 1,163 | 1,243 | +6.9% | 19.4 s |
+| 90K (88,515) | 860 | 901 | +4.8% | 98.4 s |
+| 180K (171,901) | 643 | 665 | +3.4% | 260 s |
+| 250K (238,455) | 537 | 551 | +2.7% | 435 s |
 
-Single runs with v4.0 only reached 902 tok/s at 90K and 650 tok/s at 180K. Prefill speed is the same with `--vision` on or off (within 0.5%).
+The gain is largest up to 24K. Past that, attention over the growing context takes a larger share of the time,
+and 4.0 does not change the attention kernel. Prefill speed is the same with `--vision` on or off (within 0.5%).
 
-### Decoding
+### Decoding by context length
 
-Decoding is unchanged from v3.0. Single-stream decode on a code-generation prompt runs at 160 tok/s in both releases, with the same draft acceptance and the same output text. The v3.0 single-stream, multi-stream and cross-engine decode tables in [docs/history/README-v3.0.md](docs/history/README-v3.0.md) still apply.
+Single request, tokens per second, same prompts as above:
+
+| Prompt | v3.0 | v4.0 |
+|---|---:|---:|
+| ~60 | 117.5 | 116.4 |
+| 1K | 124.0 | 122.0 |
+| 6K | 108.6 | 110.5 |
+| 24K | 99.2 | 95.5 |
+| 90K | 80.3 | 78.4 |
+| 180K | 62.4 | 65.4 |
+| 250K | 57.0 | 59.6 |
+
+4.0 does not change the decode path; the differences are run-to-run noise. Decode speed depends mostly on how
+many drafted tokens are accepted, so single prompts in a row range widely (for example 66.6 to 122.5 tok/s at 24K).
+
+### Concurrent requests
+
+Aggregate decode, short prompts, 256 tokens per request, mean of 3 runs:
+
+| Streams | v3.0 | v4.0 |
+|---:|---:|---:|
+| 1 | 115.9 | 120.3 |
+| 2 | 182.2 | 175.1 |
+| 4 | 211.4 | 202.8 |
+| 8 | 301.0 | 305.0 |
+
+Also unchanged within run-to-run noise (about ±4% on this test).
 
 ### Images and video
 
